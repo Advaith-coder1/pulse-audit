@@ -1,0 +1,5 @@
+tests/.build/
+*.pgm
+*.ppm
+synthetic_form.png
+__pycache__/

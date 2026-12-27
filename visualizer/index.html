@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pulse Audit Visualizer</title>
+<style>
+  :root { --bg:#0b0f14; --panel:#131a22; --line:#243041; --text:#d6e0ea; --muted:#7d8ea3;
+          --green:#3ddc84; --red:#ff5d5d; --blue:#4da3ff; --amber:#ffb84d; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  header { padding:20px 28px; border-bottom:1px solid var(--line); }
+  h1 { margin:0; font-size:18px; letter-spacing:.04em; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:12px; }
+  main { padding:20px 28px; display:grid; gap:18px; }
+  .controls { display:flex; flex-wrap:wrap; gap:18px; align-items:center; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 16px; }
+  .controls label { display:flex; gap:8px; align-items:center; color:var(--muted); }
+  input[type=range] { accent-color:var(--blue); width:160px; }
+  .grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
+  @media (max-width:1000px){ .grid3 { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; }
+  .panel h2 { margin:0 0 8px; font-size:13px; text-transform:none; color:var(--muted); display:flex; justify-content:space-between; }
+  .tag { font-size:10px; color:var(--amber); border:1px solid var(--amber); border-radius:4px; padding:0 5px; }
+  canvas { width:100%; height:auto; display:block; background:#fff; border-radius:4px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:16px; }
+  .stat .v { font-size:26px; font-weight:600; }
+  .stat .l { color:var(--muted); font-size:12px; }
+  .bar { height:8px; background:#1d2733; border-radius:4px; overflow:hidden; margin-top:6px; }
+  .bar > i { display:block; height:100%; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  .note { color:var(--muted); font-size:12px; margin-top:10px; }
+  .ok { color:var(--green); } .bad { color:var(--red); }
+  .counter { font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PULSE AUDIT // checkbox reader visualizer</h1>
+  <p>Single-file, dependency-free. Ground truth vs OpenCV-style heuristic vs Pulse LLM (simulated). All Pulse LLM values and latency/cost figures are simulated or user-supplied, not measured in this sandbox.</p>
+</header>
+<main>
+  <section class="controls">
+    <label><input type="checkbox" id="showBoxes" checked> bounding boxes</label>
+    <label><input type="checkbox" id="showInner"> inner measurement region</label>
+    <label>fill threshold <input type="range" id="fill" min="0" max="0.5" step="0.01" value="0.12"> <span class="counter" id="fillVal">0.12</span></label>
+    <label>simulated Pulse error rate <input type="range" id="err" min="0" max="0.5" step="0.01" value="0.25"> <span class="counter" id="errVal">25%</span></label>
+    <label>seed <input type="range" id="seed" min="1" max="20" step="1" value="7"> <span class="counter" id="seedVal">7</span></label>
+  </section>
+
+  <section class="grid3" id="panels"></section>
+
+  <section class="panel">
+    <h2>latency and cost per page <span class="tag">SIMULATED</span></h2>
+    <div class="stats">
+      <div class="stat"><div class="l">Pulse LLM latency</div><div class="v counter ok" id="latP">9 ms</div><div class="bar"><i id="barP" style="width:0.4%;background:var(--green)"></i></div></div>
+      <div class="stat"><div class="l">Pulse LLM cost</div><div class="v counter ok">$0.000</div><div class="l">local heuristic, no API call</div></div>
+      <div class="stat"><div class="l">LLM baseline latency</div><div class="v counter bad" id="latL">2200 ms</div><div class="bar"><i style="width:100%;background:var(--red)"></i></div></div>
+      <div class="stat"><div class="l">LLM baseline cost</div><div class="v counter bad">$0.02</div><div class="l">per page</div></div>
+    </div>
+    <div class="note">Latency ratio: <span class="counter" id="ratio">244x</span>. Cost for 485 pages at baseline: <span class="counter" id="batch">$9.70</span>. These are the project owner's reference figures, entered as constants; they have not been reproduced here.</div>
+  </section>
+
+  <section class="panel">
+    <h2>audit metrics <span class="tag">SIMULATED DATASET</span></h2>
+    <div class="stats" id="metrics"></div>
+    <div class="note">Dataset reference: 485 pages, 25% ground-truth error rate (user-supplied). In this view the ground truth itself is generated from a synthetic form with a fraction of labels flipped to model that error rate. Metrics below compare each reader to the noisy labels and to the clean labels.</div>
+    <table style="margin-top:12px"><thead><tr><th>reader</th><th>accuracy vs noisy GT</th><th>accuracy vs clean GT</th><th>count error</th><th>mean fill</th></tr></thead><tbody id="rows"></tbody></table>
+  </section>
+</main>
+
+<script>
+// ---- detector: js/detector.js, export block removed ----
+// detector.js - JavaScript port of detector.py: detect square checkboxes and classify each as checked or empty.
+// Pipeline: grayscale -> adaptive threshold (box mean via integral image) -> 8-connected components ->
+// size/aspect/filled-extent filters -> duplicate and nested-box removal -> inner-crop ink fraction -> classify.
+'use strict';
+
+const DEFAULTS = {
+  minSide: 12, maxSide: 120, blockSize: 31, cConst: 10, aspectTol: 0.25, minExtent: 0.75,
+  innerMargin: 0.20, fillThreshold: 0.12,
+};
+
+// Ink = pixel darker than (local box mean - cConst). Plain box mean, not OpenCV's Gaussian-weighted mean.
+function adaptiveInk(gray, w, h, blockSize, cConst) {
+  const r = (blockSize - 1) >> 1;
+  const W = w + 1;
+  const integ = new Float64Array(W * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[y * w + x];
+      integ[(y + 1) * W + (x + 1)] = integ[y * W + (x + 1)] + rowSum;
+    }
+  }
+  const ink = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r) + 1;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r) + 1;
+      const sum = integ[y1 * W + x1] - integ[y0 * W + x1] - integ[y1 * W + x0] + integ[y0 * W + x0];
+      const mean = sum / ((x1 - x0) * (y1 - y0));
+      ink[y * w + x] = gray[y * w + x] < mean - cConst ? 1 : 0;
+    }
+  }
+  return ink;
+}
+
+// 8-connected components of ink pixels, each reported as a bounding box.
+function findComponents(ink, w, h) {
+  const label = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  const comps = [];
+  for (let i = 0; i < w * h; i++) {
+    if (!ink[i] || label[i]) continue;
+    let sp = 0;
+    stack[sp++] = i; label[i] = 1;
+    let minx = w, miny = h, maxx = -1, maxy = -1;
+    while (sp > 0) {
+      const p = stack[--sp];
+      const x = p % w, y = (p - x) / w;
+      if (x < minx) minx = x; if (x > maxx) maxx = x;
+      if (y < miny) miny = y; if (y > maxy) maxy = y;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          const q = ny * w + nx;
+          if (ink[q] && !label[q]) { label[q] = 1; stack[sp++] = q; }
+        }
+      }
+    }
+    comps.push({ x: minx, y: miny, w: maxx - minx + 1, h: maxy - miny + 1 });
+  }
+  return comps;
+}
+
+// Fraction of the bounding box enclosed by ink: pixels not reachable from the box border
+// through non-ink pixels. A closed square outline encloses its interior; an X or line does not.
+function filledExtent(ink, w, h, b) {
+  const bw = b.w, bh = b.h, total = bw * bh;
+  const reach = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let qh = 0, qt = 0, reachable = 0;
+  const tryPush = (lx, ly) => {
+    const k = ly * bw + lx;
+    if (reach[k]) return;
+    if (ink[(b.y + ly) * w + (b.x + lx)]) return;
+    reach[k] = 1; queue[qt++] = k; reachable++;
+  };
+  for (let lx = 0; lx < bw; lx++) { tryPush(lx, 0); tryPush(lx, bh - 1); }
+  for (let ly = 0; ly < bh; ly++) { tryPush(0, ly); tryPush(bw - 1, ly); }
+  while (qh < qt) {
+    const k = queue[qh++];
+    const lx = k % bw, ly = (k - lx) / bw;
+    if (lx > 0) tryPush(lx - 1, ly);
+    if (lx < bw - 1) tryPush(lx + 1, ly);
+    if (ly > 0) tryPush(lx, ly - 1);
+    if (ly < bh - 1) tryPush(lx, ly + 1);
+  }
+  return (total - reachable) / total;
+}
+
+function findSquareCandidates(ink, w, h, o) {
+  const out = [];
+  for (const c of findComponents(ink, w, h)) {
+    if (c.w < o.minSide || c.h < o.minSide || c.w > o.maxSide || c.h > o.maxSide) continue;
+    if (Math.abs(c.w / c.h - 1) > o.aspectTol) continue;
+    if (filledExtent(ink, w, h, c) < o.minExtent) continue;
+    out.push(c);
+  }
+  return out;
+}
+
+function interArea(a, b) {
+  const iw = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const ih = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return iw > 0 && ih > 0 ? iw * ih : 0;
+}
+
+// Drop duplicates (IoU >= 0.5) and boxes mostly inside a larger kept box (>= 90%).
+function dedupe(boxes, iouThresh = 0.5, containThresh = 0.9) {
+  const ordered = boxes.slice().sort((p, q) => q.w * q.h - p.w * p.h);
+  const kept = [];
+  for (const b of ordered) {
+    const area = b.w * b.h;
+    const bad = kept.some((k) => {
+      const inter = interArea(b, k);
+      const union = area + k.w * k.h - inter;
+      return inter / union >= iouThresh || inter / area >= containThresh;
+    });
+    if (!bad) kept.push(b);
+  }
+  kept.sort((p, q) => (p.y - q.y) || (p.x - q.x));
+  return kept;
+}
+
+function innerFill(ink, w, h, b, margin) {
+  const m = Math.round(Math.min(b.w, b.h) * margin);
+  const x0 = b.x + m, y0 = b.y + m, x1 = b.x + b.w - m, y1 = b.y + b.h - m;
+  if (x1 <= x0 || y1 <= y0) return 0;
+  let n = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) n += ink[y * w + x];
+  return n / ((x1 - x0) * (y1 - y0));
+}
+
+// Full pipeline on a {w, h, gray} image. Returns { results, w, h, gray }.
+function detectCheckboxes(img, options) {
+  const o = Object.assign({}, DEFAULTS, options || {});
+  if (o.blockSize < 3 || o.blockSize % 2 === 0) throw new Error('blockSize must be an odd integer >= 3');
+  const ink = adaptiveInk(img.gray, img.w, img.h, o.blockSize, o.cConst);
+  const boxes = dedupe(findSquareCandidates(ink, img.w, img.h, o));
+  const results = boxes.map((b) => {
+    const fill = innerFill(ink, img.w, img.h, b, o.innerMargin);
+    return { x: b.x, y: b.y, w: b.w, h: b.h, fillRatio: Math.round(fill * 10000) / 10000, checked: fill >= o.fillThreshold };
+  });
+  return { results, w: img.w, h: img.h, gray: img.gray };
+}
+
+// Draws outlines on an RGB copy: green = checked, red = empty, blue = inner measurement region.
+function annotateRGB(img, results, innerMargin) {
+  const rgb = new Uint8Array(img.w * img.h * 3);
+  for (let i = 0; i < img.w * img.h; i++) rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = img.gray[i];
+  const put = (x, y, c) => {
+    if (x < 0 || y < 0 || x >= img.w || y >= img.h) return;
+    const p = (y * img.w + x) * 3; rgb[p] = c[0]; rgb[p + 1] = c[1]; rgb[p + 2] = c[2];
+  };
+  const rect = (x0, y0, x1, y1, c, t) => {
+    for (let k = 0; k < t; k++) {
+      for (let x = x0; x <= x1; x++) { put(x, y0 + k, c); put(x, y1 - k, c); }
+      for (let y = y0; y <= y1; y++) { put(x0 + k, y, c); put(x1 - k, y, c); }
+    }
+  };
+  for (const r of results) {
+    rect(r.x, r.y, r.x + r.w - 1, r.y + r.h - 1, r.checked ? [0, 200, 0] : [255, 0, 0], 2);
+    if (innerMargin !== undefined) {
+      const m = Math.round(Math.min(r.w, r.h) * innerMargin);
+      rect(r.x + m, r.y + m, r.x + r.w - 1 - m, r.y + r.h - 1 - m, [0, 0, 255], 1);
+    }
+  }
+  return rgb;
+}
+
+
+// ---- visualizer (app code) ----
+const W = 360, H = 200, S = 30, OUT = 2;
+const COLS = [40, 120, 200, 280], ROWS = [20, 60, 100, 140];
+const $ = (id) => document.getElementById(id);
+
+// Seeded PRNG (LCG) so the same seed always reproduces the same page.
+function rng(seed) { let s = seed >>> 0; return () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296); }
+
+// Synthetic 4x4 form. Clean labels are the ones drawn; nothing else is hidden in the image.
+function buildPage(seed) {
+  const r = rng(seed);
+  const gray = new Uint8Array(W * H).fill(255);
+  const setPx = (x, y) => { if (x >= 0 && y >= 0 && x < W && y < H) gray[y * W + x] = 0; };
+  const stamp = (cx, cy) => { for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) setPx(cx + dx, cy + dy); };
+  const line = (x0, y0, x1, y1) => { const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)); for (let s = 0; s <= n; s++) stamp(Math.round(x0 + (x1 - x0) * s / n), Math.round(y0 + (y1 - y0) * s / n)); };
+  const truth = [];
+  for (const y of ROWS) for (const x of COLS) {
+    const checked = r() < 0.45;
+    for (let yy = y; yy < y + S; yy++) for (let xx = x; xx < x + S; xx++) {
+      if (xx < x + OUT || xx >= x + S - OUT || yy < y + OUT || yy >= y + S - OUT) setPx(xx, yy);
+    }
+    if (checked) { line(x + 8, y + 8, x + S - 8, y + S - 8); line(x + S - 8, y + 8, x + 8, y + S - 8); }
+    truth.push({ x, y, w: S, h: S, checked });
+  }
+  for (let x = 30; x < 330; x++) { setPx(x, 184); setPx(x, 185); }
+  return { gray, truth };
+}
+
+function drawPanel(canvas, gray, boxes, showBoxes, showInner, innerMargin) {
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(W, H);
+  for (let i = 0; i < W * H; i++) { img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = gray[i]; img.data[i * 4 + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+  if (!showBoxes) return;
+  for (const b of boxes) {
+    ctx.lineWidth = 2; ctx.strokeStyle = b.checked ? '#00c800' : '#ff0000';
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
+    if (showInner) {
+      const m = Math.round(Math.min(b.w, b.h) * innerMargin);
+      ctx.lineWidth = 1; ctx.strokeStyle = '#0060ff';
+      ctx.strokeRect(b.x + m, b.y + m, b.w - 2 * m, b.h - 2 * m);
+    }
+  }
+}
+
+// Match detector output to the grid cell it sits on (within 2 px). Unmatched cells count as missed.
+function matchToGrid(truth, detections) {
+  return truth.map((t) => {
+    const m = detections.find((d) => Math.abs(d.x - t.x) <= 2 && Math.abs(d.y - t.y) <= 2);
+    return m ? { ...t, checked: m.checked, fillRatio: m.fillRatio, missed: false }
+             : { ...t, checked: false, fillRatio: 0, missed: true };
+  });
+}
+
+function accuracy(pred, truth) { let ok = 0; truth.forEach((t, i) => { if (pred[i] === t.checked) ok++; }); return ok / truth.length; }
+
+function render() {
+  const seed = +$('seed').value, fill = +$('fill').value, simErr = +$('err').value;
+  const showBoxes = $('showBoxes').checked, showInner = $('showInner').checked;
+  $('fillVal').textContent = fill.toFixed(2);
+  $('errVal').textContent = Math.round(simErr * 100) + '%';
+  $('seedVal').textContent = seed;
+
+  const { gray, truth } = buildPage(seed);
+
+  // Reader 1: the real JS detector run on the rendered pixels (no access to truth).
+  const detections = detectCheckboxes({ w: W, h: H, gray }, { fillThreshold: fill }).results;
+  const heur = matchToGrid(truth, detections);
+
+  // Reader 2: SIMULATED Pulse LLM. Not a real model. Flips each cell with probability simErr.
+  // Its accuracy equals 1 minus simErr by construction, so it is a parameter echo, not a measurement.
+  const pr = rng(seed * 7919 + 11);
+  const pulse = truth.map((t) => ({ ...t, checked: pr() < simErr ? !t.checked : t.checked }));
+
+  const panels = [
+    { title: 'Ground truth (synthetic, clean)', tag: 'GT', boxes: truth, note: truth.filter((t) => t.checked).length + ' of ' + truth.length + ' cells checked' },
+    { title: 'Heuristic (JS detector, real run)', tag: 'MEASURED', boxes: heur, note: detections.length + ' boxes found, ' + heur.filter((t) => t.missed).length + ' cells missed' },
+    { title: 'Pulse LLM (simulated reader)', tag: 'SIMULATED', boxes: pulse, note: 'flip rate ' + Math.round(simErr * 100) + '% (parameter, not a measurement)' },
+  ];
+  $('panels').innerHTML = panels.map((p, i) =>
+    `<div class="panel"><h2><span>${p.title}</span><span class="tag">${p.tag}</span></h2>
+     <canvas id="cv${i}"></canvas><div class="note">${p.note}</div></div>`).join('');
+  panels.forEach((p, i) => drawPanel(document.getElementById('cv' + i), gray, p.boxes, showBoxes, showInner, 0.20));
+
+  const rows = [
+    { name: 'Heuristic (JS, measured)', pred: heur.map((t) => t.checked), fill: heur.filter((t) => !t.missed).map((t) => t.fillRatio) },
+    { name: 'Pulse LLM (simulated)', pred: pulse.map((t) => t.checked), fill: null },
+  ];
+  $('rows').innerHTML = rows.map((r) => {
+    const acc = accuracy(r.pred, truth);
+    const countErr = Math.abs(r.pred.filter(Boolean).length - truth.filter((t) => t.checked).length);
+    const meanFill = r.fill && r.fill.length ? (r.fill.reduce((a, b) => a + b, 0) / r.fill.length).toFixed(3) : '-';
+    return `<tr><td>${r.name}</td><td>${(acc * 100).toFixed(1)}%</td><td>${countErr}</td><td>${meanFill}</td></tr>`;
+  }).join('');
+
+  $('metrics').innerHTML = [
+    ['cells per page', String(truth.length), 'synthetic 4x4 grid, seed ' + seed],
+    ['heuristic cells found', heur.filter((t) => !t.missed).length + ' / ' + truth.length, 'matched within 2 px'],
+    ['heuristic missed cells', String(heur.filter((t) => t.missed).length), 'no closed outline or failed filter'],
+    ['dataset GT error rate', '25%', 'user-supplied, 485 pages; not in this repo'],
+  ].map(([l, v, s]) => `<div class="stat"><div class="v counter">${v}</div><div class="l">${l}</div><div class="l">${s}</div></div>`).join('');
+}
+
+// Reference constants supplied by the project owner. Not measured in this sandbox.
+const LAT_PULSE_MS = 9, LAT_LLM_MS = 2200, COST_LLM_USD = 0.02, PAGES = 485;
+$('latL').textContent = LAT_LLM_MS + ' ms';
+$('ratio').textContent = (LAT_LLM_MS / LAT_PULSE_MS).toFixed(0) + 'x (2200 / 9 = 244.4)';
+$('batch').textContent = '$' + (COST_LLM_USD * PAGES).toFixed(2) + ' (0.02 x 485)';
+
+['showBoxes', 'showInner', 'fill', 'err', 'seed'].forEach((id) => $(id).addEventListener('input', render));
+render();
+</script>
+</body>
+</html>
