@@ -1,12 +1,11 @@
 // cli.js - command line front end for detector.js (Node.js with fs and PNM images).
 // Usage: node cli.js <image.pgm|image.ppm> [-o annotated.ppm] [--json] [options]
-// Not run in this sandbox (no local require or binary file writes available here).
 'use strict';
 const D = require('./detector.js');
 const USAGE = 'Usage: node cli.js <image.pgm|ppm> [-o out.ppm] [--json] [--min-side N] [--max-side N] ' +
-  '[--aspect-tol F] [--min-extent F] [--block-size N] [--c-const F] [--inner-margin F] [--fill-threshold F]';
+  '[--aspect-tol F] [--min-support F] [--block-size N] [--c-const F] [--inner-margin F] [--fill-threshold F]';
 const NUMERIC = {
-  '--min-side': 'minSide', '--max-side': 'maxSide', '--aspect-tol': 'aspectTol', '--min-extent': 'minExtent',
+  '--min-side': 'minSide', '--max-side': 'maxSide', '--aspect-tol': 'aspectTol', '--min-support': 'minSupport',
   '--block-size': 'blockSize', '--c-const': 'cConst', '--inner-margin': 'innerMargin', '--fill-threshold': 'fillThreshold',
 };
 function parseArgs(argv) {
@@ -78,7 +77,7 @@ function main(argv) {
     console.log('\nTotal: ' + r.length + '  checked: ' + checked + '  empty: ' + (r.length - checked));
   }
   if (opts.output) {
-    writePPM(opts.output, out.w, out.h, D.annotateRGB(out, r, opts.innerMargin !== undefined ? opts.innerMargin : D.DEFAULTS.innerMargin));
+    writePPM(opts.output, out.w, out.h, D.annotateRGB(out, r));
     console.error('Annotated image written to ' + opts.output);
   }
   return 0;

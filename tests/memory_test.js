@@ -40,3 +40,4 @@ expected.forEach((e, i) => {
 const blank = { w: W, h: H, gray: new Uint8Array(W * H).fill(255) };
 check(detectCheckboxes(blank).results.length === 0, 'blank page yields 0 detections');
 console.log('\n' + (failures === 0 ? 'ALL CHECKS PASSED' : failures + ' CHECK(S) FAILED'));
+if (failures && typeof process !== 'undefined') process.exitCode = 1;

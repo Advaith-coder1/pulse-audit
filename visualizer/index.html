@@ -38,35 +38,33 @@
 <body>
 <header>
   <h1>PULSE AUDIT // checkbox reader visualizer</h1>
-  <p>Single-file, dependency-free. Ground truth vs OpenCV-style heuristic vs Pulse LLM (simulated). All Pulse LLM values and latency/cost figures are simulated or user-supplied, not measured in this sandbox.</p>
+  <p>Single-file, dependency-free. The detector panel is a real run on a synthetic page. The simulated reader is not a real model: it flips correct answers at random.</p>
 </header>
 <main>
   <section class="controls">
     <label><input type="checkbox" id="showBoxes" checked> bounding boxes</label>
     <label><input type="checkbox" id="showInner"> inner measurement region</label>
     <label>fill threshold <input type="range" id="fill" min="0" max="0.5" step="0.01" value="0.12"> <span class="counter" id="fillVal">0.12</span></label>
-    <label>simulated Pulse error rate <input type="range" id="err" min="0" max="0.5" step="0.01" value="0.25"> <span class="counter" id="errVal">25%</span></label>
+    <label>simulated reader error rate <input type="range" id="err" min="0" max="0.5" step="0.01" value="0.25"> <span class="counter" id="errVal">25%</span></label>
+    <label>label error rate <input type="range" id="lab" min="0" max="0.5" step="0.01" value="0.10"> <span class="counter" id="labVal">10%</span></label>
     <label>seed <input type="range" id="seed" min="1" max="20" step="1" value="7"> <span class="counter" id="seedVal">7</span></label>
   </section>
 
   <section class="grid3" id="panels"></section>
 
   <section class="panel">
-    <h2>latency and cost per page <span class="tag">SIMULATED</span></h2>
+    <h2>detector speed <span class="tag">MEASURED HERE</span></h2>
     <div class="stats">
-      <div class="stat"><div class="l">Pulse LLM latency</div><div class="v counter ok" id="latP">9 ms</div><div class="bar"><i id="barP" style="width:0.4%;background:var(--green)"></i></div></div>
-      <div class="stat"><div class="l">Pulse LLM cost</div><div class="v counter ok">$0.000</div><div class="l">local heuristic, no API call</div></div>
-      <div class="stat"><div class="l">LLM baseline latency</div><div class="v counter bad" id="latL">2200 ms</div><div class="bar"><i style="width:100%;background:var(--red)"></i></div></div>
-      <div class="stat"><div class="l">LLM baseline cost</div><div class="v counter bad">$0.02</div><div class="l">per page</div></div>
+      <div class="stat"><div class="v counter" id="ms">-</div><div class="l">median of 25 runs on this 360 x 200 page, in this browser</div></div>
     </div>
-    <div class="note">Latency ratio: <span class="counter" id="ratio">244x</span>. Cost for 485 pages at baseline: <span class="counter" id="batch">$9.70</span>. These are the project owner's reference figures, entered as constants; they have not been reproduced here.</div>
+    <div class="note">A full scanned page has over 100 times as many pixels and takes far longer. No other reader is timed here, so this says nothing about relative speed or cost.</div>
   </section>
 
   <section class="panel">
     <h2>audit metrics <span class="tag">SIMULATED DATASET</span></h2>
     <div class="stats" id="metrics"></div>
-    <div class="note">Dataset reference: 485 pages, 25% ground-truth error rate (user-supplied). In this view the ground truth itself is generated from a synthetic form with a fraction of labels flipped to model that error rate. Metrics below compare each reader to the noisy labels and to the clean labels.</div>
-    <table style="margin-top:12px"><thead><tr><th>reader</th><th>accuracy vs noisy GT</th><th>accuracy vs clean GT</th><th>count error</th><th>mean fill</th></tr></thead><tbody id="rows"></tbody></table>
+    <div class="note">Clean labels are the marks actually drawn on the synthetic page. Noisy labels flip a random share of them, set by the label error rate slider, to show how label errors change a reader's score.</div>
+    <table style="margin-top:12px"><thead><tr><th>reader</th><th>accuracy vs noisy labels</th><th>accuracy vs clean labels</th><th>checked-count error</th><th>mean fill</th></tr></thead><tbody id="rows"></tbody></table>
   </section>
 </main>
 
@@ -74,11 +72,12 @@
 // ---- detector: js/detector.js, export block removed ----
 // detector.js - JavaScript port of detector.py: detect square checkboxes and classify each as checked or empty.
 // Pipeline: grayscale -> adaptive threshold (box mean via integral image) -> 8-connected components ->
-// size/aspect/filled-extent filters -> duplicate and nested-box removal -> inner-crop ink fraction -> classify.
+// square-outline test on isolated regions and on pairs of vertical strokes -> duplicate and nested-box
+// removal -> inner-crop ink fraction -> classify.
 'use strict';
 
 const DEFAULTS = {
-  minSide: 12, maxSide: 120, blockSize: 31, cConst: 10, aspectTol: 0.25, minExtent: 0.75,
+  minSide: 12, maxSide: 120, blockSize: 31, cConst: 10, aspectTol: 0.25, minSupport: 0.75,
   innerMargin: 0.20, fillThreshold: 0.12,
 };
 
@@ -136,41 +135,162 @@ function findComponents(ink, w, h) {
   return comps;
 }
 
-// Fraction of the bounding box enclosed by ink: pixels not reachable from the box border
-// through non-ink pixels. A closed square outline encloses its interior; an X or line does not.
-function filledExtent(ink, w, h, b) {
-  const bw = b.w, bh = b.h, total = bw * bh;
-  const reach = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  let qh = 0, qt = 0, reachable = 0;
-  const tryPush = (lx, ly) => {
-    const k = ly * bw + lx;
-    if (reach[k]) return;
-    if (ink[(b.y + ly) * w + (b.x + lx)]) return;
-    reach[k] = 1; queue[qt++] = k; reachable++;
-  };
-  for (let lx = 0; lx < bw; lx++) { tryPush(lx, 0); tryPush(lx, bh - 1); }
-  for (let ly = 0; ly < bh; ly++) { tryPush(0, ly); tryPush(bw - 1, ly); }
-  while (qh < qt) {
-    const k = queue[qh++];
-    const lx = k % bw, ly = (k - lx) / bw;
-    if (lx > 0) tryPush(lx - 1, ly);
-    if (lx < bw - 1) tryPush(lx + 1, ly);
-    if (ly > 0) tryPush(lx, ly - 1);
-    if (ly < bh - 1) tryPush(lx, ly + 1);
+// How far from the bounding-box edge an outline may sit, to allow for skew and thick lines.
+function band(side) { return Math.max(2, Math.round(side * 0.12)); }
+
+// For the columns (or rows, if byRow) of a rectangle: the fraction that contain ink, and the longest
+// stretch that doesn't. A rectangle that leaves the page counts as empty.
+function scan(ink, w, h, x0, y0, rw, rh, byRow) {
+  const outer = byRow ? rh : rw, inner = byRow ? rw : rh;
+  if (x0 < 0 || y0 < 0 || x0 + rw > w || y0 + rh > h) return { covered: 0, gap: outer };
+  let n = 0, run = 0, gap = 0;
+  for (let i = 0; i < outer; i++) {
+    let hit = false;
+    for (let j = 0; j < inner && !hit; j++) hit = ink[byRow ? (y0 + i) * w + x0 + j : (y0 + j) * w + x0 + i] === 1;
+    if (hit) { n++; run = 0; } else gap = Math.max(gap, ++run);
   }
-  return (total - reachable) / total;
+  return { covered: n / outer, gap };
+}
+function coverage(...args) { return scan(...args).covered; }
+
+// How far the middle of a side bulges past its ends, in px. Skew tilts a side but doesn't bow it.
+// inkAt(i, d) reads the pixel i along the side and d in from the edge.
+function bow(inkAt, length, depthLimit) {
+  const depth = [];
+  for (let i = 0; i < length; i++) {
+    for (let d = 0; d < depthLimit; d++) if (inkAt(i, d)) { depth.push(d); break; }
+  }
+  const third = Math.ceil(depth.length / 3);
+  const median = (a) => { a.sort((p, q) => p - q); return (a[(a.length - 1) >> 1] + a[a.length >> 1]) / 2; };
+  const left = median(depth.slice(0, third)), right = median(depth.slice(-third));
+  return Math.abs(median(depth.slice(third, -third)) - (left + right) / 2);
 }
 
-function findSquareCandidates(ink, w, h, o) {
-  const out = [];
-  for (const c of findComponents(ink, w, h)) {
-    if (c.w < o.minSide || c.h < o.minSide || c.w > o.maxSide || c.h > o.maxSide) continue;
-    if (Math.abs(c.w / c.h - 1) > o.aspectTol) continue;
-    if (filledExtent(ink, w, h, c) < o.minExtent) continue;
-    out.push(c);
+// True if ink forms four straight sides with no large gap, and reaches all four corners.
+// The gap check rejects letters with feet, such as m and H. The bow and corner checks reject
+// round shapes, such as O, D and 0.
+function isSquareOutline(ink, w, h, b, minSupport) {
+  const dx = band(b.w), dy = band(b.h), right = b.x + b.w - dx, bottom = b.y + b.h - dy;
+  const solid = (x, y, rw, rh, byRow) => {
+    const s = scan(ink, w, h, x, y, rw, rh, byRow);
+    return s.covered >= minSupport && s.gap <= Math.max(3, Math.round(0.1 * (byRow ? rh : rw)));
+  };
+  const at = (x, y) => ink[y * w + x];
+  const x1 = b.x + b.w - 1, y1 = b.y + b.h - 1;
+  const straight = (inkAt, length, depthLimit) => bow(inkAt, length, depthLimit) <= Math.max(1, 0.04 * length);
+  // Ink must come close to each corner itself: a skewed box does, a curve cuts across.
+  const reach = Math.max(1, Math.round(Math.min(b.w, b.h) * 0.09));
+  const inkNear = (cx, cy, sx, sy) => {
+    for (let i = 0; i <= reach; i++) for (let j = 0; i + j <= reach; j++) if (at(cx + sx * i, cy + sy * j)) return true;
+    return false;
+  };
+  return solid(b.x, b.y, b.w, dy, false) && solid(b.x, bottom, b.w, dy, false) &&
+    solid(b.x, b.y, dx, b.h, true) && solid(right, b.y, dx, b.h, true) &&
+    straight((i, d) => at(b.x + i, b.y + d), b.w, dy) && straight((i, d) => at(b.x + i, y1 - d), b.w, dy) &&
+    straight((i, d) => at(b.x + d, b.y + i), b.h, dx) && straight((i, d) => at(x1 - d, b.y + i), b.h, dx) &&
+    inkNear(b.x, b.y, 1, 1) && inkNear(x1, b.y, -1, 1) && inkNear(b.x, y1, 1, -1) && inkNear(x1, y1, -1, -1);
+}
+
+// True if two or more sides carry on past the corners, as they do in a table cell.
+function linesContinue(ink, w, h, b) {
+  const dx = band(b.w), dy = band(b.h);
+  const reach = Math.max(4, Math.round(Math.min(b.w, b.h) * 0.25));
+  const gap = 2; // skip pixels next to the corner, where a thick outline can spill over
+  let count = 0;
+  for (const y of [b.y, b.y + b.h - dy]) for (const x of [b.x - gap - reach, b.x + b.w + gap]) {
+    if (coverage(ink, w, h, x, y, reach, dy, false) >= 0.9) count++;
   }
-  return out;
+  for (const x of [b.x, b.x + b.w - dx]) for (const y of [b.y - gap - reach, b.y + b.h + gap]) {
+    if (coverage(ink, w, h, x, y, dx, reach, true) >= 0.9) count++;
+  }
+  return count >= 2;
+}
+
+// Minimum run lengths to search with. Each one suits boxes with sides about 1.2 to 3.5 times as long.
+function strokeScales(minSide, maxSide) {
+  const scales = [];
+  for (let k = Math.max(3, minSide * 0.7); k * 1.2 <= maxSide; k *= 1.7) scales.push(Math.floor(k));
+  return scales;
+}
+
+// Near-vertical strokes that could be the side of a box, with gaps of up to 4 px bridged.
+// Only unbroken runs of at least `run` px count, which drops most diagonal marks.
+function findVerticalStrokes(ink, w, h, run) {
+  const mask = new Uint8Array(w * h);
+  // Looking 1 px each way keeps a slightly skewed stroke in one column. Undone below.
+  const near = (x, y) => ink[y * w + x] || (x > 0 && ink[y * w + x - 1]) || (x < w - 1 && ink[y * w + x + 1]);
+  for (let x = 0; x < w; x++) {
+    let start = -1, prevEnd = -Infinity;
+    for (let y = 0; y <= h; y++) {
+      if (y < h && near(x, y)) { if (start < 0) start = y; continue; }
+      if (start >= 0 && y - start >= run) {
+        const from = start - prevEnd <= 4 ? prevEnd : start;
+        for (let q = from; q < y; q++) mask[q * w + x] = 1;
+        prevEnd = y;
+      }
+      start = -1;
+    }
+  }
+  return findComponents(mask, w, h)
+    .filter((c) => c.h >= run * 1.2 && c.h <= run * 3.5)
+    .map((c) => ({ x: c.x + 1, y: c.y, w: Math.max(1, c.w - 2), h: c.h }));
+}
+
+function iou(a, b) {
+  const inter = interArea(a, b);
+  return inter / (a.w * a.h + b.w * b.h - inter);
+}
+
+// Square checkboxes, found two ways:
+// 1. Isolated ink regions whose bounding box is a square outline.
+// 2. Pairs of parallel vertical strokes joined at top and bottom. This finds the box itself when
+//    a mark, a rule or nearby text touches it and stretches the ink region.
+function findSquareCandidates(ink, w, h, o) {
+  const fits = (b) => b.w >= o.minSide && b.h >= o.minSide && b.w <= o.maxSide && b.h <= o.maxSide &&
+    Math.abs(b.w / b.h - 1) <= o.aspectTol;
+  const boxBetween = (l, r, tol) => {
+    // A mark through a corner lengthens one stroke or both. So try the longer stroke's end,
+    // small trims from it, and the shorter stroke's end. Blur can also leave the side 1 px short.
+    const width = r.x + r.w - l.x;
+    const top = Math.min(l.y, r.y), end = Math.max(l.y + l.h, r.y + r.h);
+    const tops = [Math.max(l.y, r.y)], ends = [Math.min(l.y + l.h, r.y + r.h)];
+    for (let t = 0; t <= tol; t += Math.max(1, Math.floor(tol / 3))) { tops.push(top + t); ends.push(end - t); }
+    tops.sort((p, q) => p - q).push(Math.max(0, top - 1));
+    ends.sort((p, q) => q - p).push(Math.min(h, end + 1));
+    // The 2 px outside must be mostly clear, so that the edges aren't inside a letter.
+    const clear = (y) => coverage(ink, w, h, l.x, y, width, 2, false) < 0.5;
+    const stops = ends.filter(clear);
+    for (const y0 of tops.filter((y) => clear(y - 2))) for (const y1 of stops) {
+      const b = { x: l.x, y: y0, w: width, h: y1 - y0 };
+      if (fits(b) && isSquareOutline(ink, w, h, b, o.minSupport) && !linesContinue(ink, w, h, b)) return b;
+    }
+    return null;
+  };
+  const paired = [];
+  for (const run of strokeScales(o.minSide, o.maxSide)) {
+    const strokes = findVerticalStrokes(ink, w, h, run).sort((p, q) => p.y - q.y);
+    const maxSlack = Math.max(3, Math.round(run * 3.5 * 0.4));
+    let first = 0;
+    for (const l of strokes) {
+      const tol = Math.max(3, Math.round(l.h * 0.22));
+      const slack = Math.max(3, Math.round(l.h * 0.4));
+      while (strokes[first].y < l.y - maxSlack) first++;
+      for (let j = first; j < strokes.length && strokes[j].y <= l.y + slack; j++) {
+        const r = strokes[j];
+        if (r.x <= l.x || r.y < l.y - slack || Math.abs(r.y + r.h - l.y - l.h) > slack) continue;
+        // The box may be up to `slack` shorter or taller than the left stroke.
+        const span = r.x + r.w - l.x;
+        if (span < Math.max(o.minSide, (l.h - slack) * (1 - o.aspectTol))) continue;
+        if (span > Math.min(o.maxSide, (l.h + slack) * (1 + o.aspectTol))) continue;
+        const b = boxBetween(l, r, tol);
+        if (b) paired.push(b);
+      }
+    }
+  }
+  // A paired box excludes ink from the mark, so it is the more exact of the two.
+  const regions = findComponents(ink, w, h).filter((c) => fits(c) &&
+    isSquareOutline(ink, w, h, c, o.minSupport) && paired.every((p) => iou(c, p) < 0.5));
+  return paired.concat(regions);
 }
 
 function interArea(a, b) {
@@ -196,12 +316,43 @@ function dedupe(boxes, iouThresh = 0.5, containThresh = 0.9) {
   return kept;
 }
 
-function innerFill(ink, w, h, b, margin) {
-  const m = Math.round(Math.min(b.w, b.h) * margin);
-  const x0 = b.x + m, y0 = b.y + m, x1 = b.x + b.w - m, y1 = b.y + b.h - m;
+// Pixels to skip on each edge: innerMargin, or more if the printed outline is thicker.
+function measureInset(ink, w, b, innerMargin) {
+  const side = Math.min(b.w, b.h), base = Math.round(side * innerMargin);
+  const cap = Math.max(Math.round(side * 0.35), base);
+  const cx = Math.floor(b.w * 0.2), cy = Math.floor(b.h * 0.2);
+  const rowInk = (y) => { let n = 0; for (let x = cx; x < b.w - cx; x++) n += ink[(b.y + y) * w + b.x + x]; return n / (b.w - 2 * cx); };
+  const colInk = (x) => { let n = 0; for (let y = cy; y < b.h - cy; y++) n += ink[(b.y + y) * w + b.x + x]; return n / (b.h - 2 * cy); };
+  let thickest = 0;
+  for (const at of [rowInk, (t) => rowInk(b.h - 1 - t), colInk, (t) => colInk(b.w - 1 - t)]) {
+    let t = 0;
+    while (t < cap && at(t) >= 0.5) t++;
+    thickest = Math.max(thickest, t);
+  }
+  return Math.min(cap, Math.max(base, thickest + 1));
+}
+
+// Ink fraction inside the box, skipping inset pixels on every edge.
+function innerFill(ink, gray, w, h, b, inset) {
+  const x0 = b.x + inset, y0 = b.y + inset, x1 = b.x + b.w - inset, y1 = b.y + b.h - inset;
   if (x1 <= x0 || y1 <= y0) return 0;
+  // The adaptive threshold hollows out large solid fills, because the local mean is itself dark.
+  // So also count pixels closer to the outline's gray level than to the paper's.
+  const pad = Math.max(4, Math.round(Math.min(b.w, b.h) * 0.1));
+  const outline = [], around = [];
+  for (let y = Math.max(0, b.y - pad); y < Math.min(h, b.y + b.h + pad); y++) {
+    for (let x = Math.max(0, b.x - pad); x < Math.min(w, b.x + b.w + pad); x++) {
+      const i = y * w + x;
+      around.push(gray[i]);
+      if (ink[i] && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) outline.push(gray[i]);
+    }
+  }
+  const quantile = (a, q) => a.sort((p, r) => p - r)[Math.floor((a.length - 1) * q)];
+  const midpoint = (quantile(outline, 0.5) + quantile(around, 0.9)) / 2;
   let n = 0;
-  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) n += ink[y * w + x];
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    if (ink[y * w + x] || gray[y * w + x] < midpoint) n++;
+  }
   return n / ((x1 - x0) * (y1 - y0));
 }
 
@@ -212,14 +363,15 @@ function detectCheckboxes(img, options) {
   const ink = adaptiveInk(img.gray, img.w, img.h, o.blockSize, o.cConst);
   const boxes = dedupe(findSquareCandidates(ink, img.w, img.h, o));
   const results = boxes.map((b) => {
-    const fill = innerFill(ink, img.w, img.h, b, o.innerMargin);
-    return { x: b.x, y: b.y, w: b.w, h: b.h, fillRatio: Math.round(fill * 10000) / 10000, checked: fill >= o.fillThreshold };
+    const inset = measureInset(ink, img.w, b, o.innerMargin);
+    const fill = innerFill(ink, img.gray, img.w, img.h, b, inset);
+    return { x: b.x, y: b.y, w: b.w, h: b.h, fillRatio: Math.round(fill * 10000) / 10000, checked: fill >= o.fillThreshold, inset };
   });
   return { results, w: img.w, h: img.h, gray: img.gray };
 }
 
 // Draws outlines on an RGB copy: green = checked, red = empty, blue = inner measurement region.
-function annotateRGB(img, results, innerMargin) {
+function annotateRGB(img, results) {
   const rgb = new Uint8Array(img.w * img.h * 3);
   for (let i = 0; i < img.w * img.h; i++) rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = img.gray[i];
   const put = (x, y, c) => {
@@ -234,14 +386,11 @@ function annotateRGB(img, results, innerMargin) {
   };
   for (const r of results) {
     rect(r.x, r.y, r.x + r.w - 1, r.y + r.h - 1, r.checked ? [0, 200, 0] : [255, 0, 0], 2);
-    if (innerMargin !== undefined) {
-      const m = Math.round(Math.min(r.w, r.h) * innerMargin);
-      rect(r.x + m, r.y + m, r.x + r.w - 1 - m, r.y + r.h - 1 - m, [0, 0, 255], 1);
-    }
+    const m = r.inset;
+    rect(r.x + m, r.y + m, r.x + r.w - 1 - m, r.y + r.h - 1 - m, [0, 0, 255], 1);
   }
   return rgb;
 }
-
 
 // ---- visualizer (app code) ----
 const W = 360, H = 200, S = 30, OUT = 2;
@@ -271,7 +420,7 @@ function buildPage(seed) {
   return { gray, truth };
 }
 
-function drawPanel(canvas, gray, boxes, showBoxes, showInner, innerMargin) {
+function drawPanel(canvas, gray, boxes, showBoxes, showInner) {
   canvas.width = W; canvas.height = H;
   const ctx = canvas.getContext('2d');
   const img = ctx.createImageData(W, H);
@@ -281,8 +430,8 @@ function drawPanel(canvas, gray, boxes, showBoxes, showInner, innerMargin) {
   for (const b of boxes) {
     ctx.lineWidth = 2; ctx.strokeStyle = b.checked ? '#00c800' : '#ff0000';
     ctx.strokeRect(b.x, b.y, b.w, b.h);
-    if (showInner) {
-      const m = Math.round(Math.min(b.w, b.h) * innerMargin);
+    if (showInner && b.inset) {
+      const m = b.inset;
       ctx.lineWidth = 1; ctx.strokeStyle = '#0060ff';
       ctx.strokeRect(b.x + m, b.y + m, b.w - 2 * m, b.h - 2 * m);
     }
@@ -293,7 +442,7 @@ function drawPanel(canvas, gray, boxes, showBoxes, showInner, innerMargin) {
 function matchToGrid(truth, detections) {
   return truth.map((t) => {
     const m = detections.find((d) => Math.abs(d.x - t.x) <= 2 && Math.abs(d.y - t.y) <= 2);
-    return m ? { ...t, checked: m.checked, fillRatio: m.fillRatio, missed: false }
+    return m ? { ...t, checked: m.checked, fillRatio: m.fillRatio, inset: m.inset, missed: false }
              : { ...t, checked: false, fillRatio: 0, missed: true };
   });
 }
@@ -301,10 +450,11 @@ function matchToGrid(truth, detections) {
 function accuracy(pred, truth) { let ok = 0; truth.forEach((t, i) => { if (pred[i] === t.checked) ok++; }); return ok / truth.length; }
 
 function render() {
-  const seed = +$('seed').value, fill = +$('fill').value, simErr = +$('err').value;
+  const seed = +$('seed').value, fill = +$('fill').value, simErr = +$('err').value, labelErr = +$('lab').value;
   const showBoxes = $('showBoxes').checked, showInner = $('showInner').checked;
   $('fillVal').textContent = fill.toFixed(2);
   $('errVal').textContent = Math.round(simErr * 100) + '%';
+  $('labVal').textContent = Math.round(labelErr * 100) + '%';
   $('seedVal').textContent = seed;
 
   const { gray, truth } = buildPage(seed);
@@ -313,48 +463,58 @@ function render() {
   const detections = detectCheckboxes({ w: W, h: H, gray }, { fillThreshold: fill }).results;
   const heur = matchToGrid(truth, detections);
 
-  // Reader 2: SIMULATED Pulse LLM. Not a real model. Flips each cell with probability simErr.
-  // Its accuracy equals 1 minus simErr by construction, so it is a parameter echo, not a measurement.
+  // Reader 2: SIMULATED. Not a real model. Flips each cell with probability simErr.
+  // Its accuracy is about 1 minus simErr by construction, so it is a parameter echo, not a measurement.
   const pr = rng(seed * 7919 + 11);
-  const pulse = truth.map((t) => ({ ...t, checked: pr() < simErr ? !t.checked : t.checked }));
+  const simulated = truth.map((t) => ({ ...t, checked: pr() < simErr ? !t.checked : t.checked }));
+
+  // Noisy labels: the clean labels with a random share flipped.
+  const lr = rng(seed * 104729 + 23);
+  const noisy = truth.map((t) => ({ ...t, checked: lr() < labelErr ? !t.checked : t.checked }));
+  const flipped = noisy.filter((t, i) => t.checked !== truth[i].checked).length;
 
   const panels = [
-    { title: 'Ground truth (synthetic, clean)', tag: 'GT', boxes: truth, note: truth.filter((t) => t.checked).length + ' of ' + truth.length + ' cells checked' },
-    { title: 'Heuristic (JS detector, real run)', tag: 'MEASURED', boxes: heur, note: detections.length + ' boxes found, ' + heur.filter((t) => t.missed).length + ' cells missed' },
-    { title: 'Pulse LLM (simulated reader)', tag: 'SIMULATED', boxes: pulse, note: 'flip rate ' + Math.round(simErr * 100) + '% (parameter, not a measurement)' },
+    { title: 'Clean labels (what was drawn)', tag: 'SYNTHETIC', boxes: truth, note: truth.filter((t) => t.checked).length + ' of ' + truth.length + ' cells checked' },
+    { title: 'Detector (js/detector.js)', tag: 'REAL RUN', boxes: heur, note: detections.length + ' boxes found, ' + heur.filter((t) => t.missed).length + ' cells missed' },
+    { title: 'Simulated reader', tag: 'SIMULATED', boxes: simulated, note: 'flip rate ' + Math.round(simErr * 100) + '% (a setting, not a measurement)' },
   ];
   $('panels').innerHTML = panels.map((p, i) =>
     `<div class="panel"><h2><span>${p.title}</span><span class="tag">${p.tag}</span></h2>
      <canvas id="cv${i}"></canvas><div class="note">${p.note}</div></div>`).join('');
-  panels.forEach((p, i) => drawPanel(document.getElementById('cv' + i), gray, p.boxes, showBoxes, showInner, 0.20));
+  panels.forEach((p, i) => drawPanel(document.getElementById('cv' + i), gray, p.boxes, showBoxes, showInner));
 
   const rows = [
-    { name: 'Heuristic (JS, measured)', pred: heur.map((t) => t.checked), fill: heur.filter((t) => !t.missed).map((t) => t.fillRatio) },
-    { name: 'Pulse LLM (simulated)', pred: pulse.map((t) => t.checked), fill: null },
+    { name: 'Detector (real run)', pred: heur.map((t) => t.checked), fill: heur.filter((t) => !t.missed).map((t) => t.fillRatio) },
+    { name: 'Simulated reader', pred: simulated.map((t) => t.checked), fill: null },
   ];
   $('rows').innerHTML = rows.map((r) => {
-    const acc = accuracy(r.pred, truth);
     const countErr = Math.abs(r.pred.filter(Boolean).length - truth.filter((t) => t.checked).length);
     const meanFill = r.fill && r.fill.length ? (r.fill.reduce((a, b) => a + b, 0) / r.fill.length).toFixed(3) : '-';
-    return `<tr><td>${r.name}</td><td>${(acc * 100).toFixed(1)}%</td><td>${countErr}</td><td>${meanFill}</td></tr>`;
+    return `<tr><td>${r.name}</td><td>${(accuracy(r.pred, noisy) * 100).toFixed(1)}%</td><td>${(accuracy(r.pred, truth) * 100).toFixed(1)}%</td><td>${countErr}</td><td>${meanFill}</td></tr>`;
   }).join('');
 
   $('metrics').innerHTML = [
     ['cells per page', String(truth.length), 'synthetic 4x4 grid, seed ' + seed],
-    ['heuristic cells found', heur.filter((t) => !t.missed).length + ' / ' + truth.length, 'matched within 2 px'],
-    ['heuristic missed cells', String(heur.filter((t) => t.missed).length), 'no closed outline or failed filter'],
-    ['dataset GT error rate', '25%', 'user-supplied, 485 pages; not in this repo'],
+    ['detector cells found', heur.filter((t) => !t.missed).length + ' / ' + truth.length, 'matched within 2 px'],
+    ['detector missed cells', String(heur.filter((t) => t.missed).length), 'no square outline found'],
+    ['labels flipped', flipped + ' / ' + truth.length, 'noisy labels on this page'],
   ].map(([l, v, s]) => `<div class="stat"><div class="v counter">${v}</div><div class="l">${l}</div><div class="l">${s}</div></div>`).join('');
 }
 
-// Reference constants supplied by the project owner. Not measured in this sandbox.
-const LAT_PULSE_MS = 9, LAT_LLM_MS = 2200, COST_LLM_USD = 0.02, PAGES = 485;
-$('latL').textContent = LAT_LLM_MS + ' ms';
-$('ratio').textContent = (LAT_LLM_MS / LAT_PULSE_MS).toFixed(0) + 'x (2200 / 9 = 244.4)';
-$('batch').textContent = '$' + (COST_LLM_USD * PAGES).toFixed(2) + ' (0.02 x 485)';
+// Times the detector alone, on the page for seed 7.
+function timeDetector() {
+  const { gray } = buildPage(7), times = [];
+  for (let i = 0; i < 25; i++) {
+    const t0 = performance.now();
+    detectCheckboxes({ w: W, h: H, gray });
+    times.push(performance.now() - t0);
+  }
+  $('ms').textContent = times.sort((a, b) => a - b)[12].toFixed(1) + ' ms';
+}
 
-['showBoxes', 'showInner', 'fill', 'err', 'seed'].forEach((id) => $(id).addEventListener('input', render));
+['showBoxes', 'showInner', 'fill', 'err', 'lab', 'seed'].forEach((id) => $(id).addEventListener('input', render));
 render();
+timeDetector();
 </script>
 </body>
 </html>
